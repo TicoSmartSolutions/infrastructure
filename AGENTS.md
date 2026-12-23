@@ -10,7 +10,7 @@ Arquitetura **planejada**: o repositório ainda está vazio. A visão global est
 
 ## Ambiente local (Docker Compose)
 
-O arquivo fica em `local/docker-compose.yml` e espera os repositórios clonados lado a lado na mesma pasta. O passo a passo para rodar está no [README do mcp](https://github.com/TicoSmartSolutions/mcp/blob/main/README.md#como-rodar).
+O arquivo fica em `local/docker-compose.yml` e espera os repositórios clonados lado a lado na mesma pasta ou workspace. O passo a passo para rodar está no [README do mcp](https://github.com/TicoSmartSolutions/mcp/blob/main/README.md#como-rodar).
 
 O que sobe:
 
@@ -41,8 +41,8 @@ As ferramentas já escolhidas para quando o projeto for para a nuvem:
 | Infraestrutura como código | **Terraform** no GCP, com o estado guardado num bucket do GCS |
 | Onde rodam os serviços | **GKE** (Kubernetes gerenciado do GCP), um deploy por serviço, escalando pelo tamanho da fila |
 | Filas e entrega agendada | **Pub/Sub** e **Cloud Tasks**, com novos Adapters de `MessageBus` e `Scheduler` |
-| Entrada de tráfego | **Load Balancer** com **Cloud Armor** |
-| Bancos | PostgreSQL gerenciado e **Memorystore for Redis** |
+| Entrada de tráfego | **Load Balancer** com **Cloud Armor** para segurança contra ataques. |
+| Bancos | PostgreSQL gerenciado, Firestore, BigQuery e **Memorystore for Redis** |
 | Segredos | **Secret Manager** |
 | Hospedagem do `frontend-web` | **Firebase Hosting**, com CDN e HTTPS |
 | CI/CD | **GitHub Actions**: testes e build a cada pull request; deploy no GKE e no Firebase Hosting a cada merge na `main`, com autenticação no GCP por Workload Identity Federation |
