@@ -17,7 +17,7 @@ O que sobe:
 - Todos os serviços, cada um com o seu `Dockerfile`. O `payment-strategies` separa `checkout` e `settlement-worker`.
 - RabbitMQ (com os plugins de mensagem com atraso e de distribuição por hash), PostgreSQL e Redis, em imagens oficiais.
 - Um script inicial que cria as exchanges e filas do RabbitMQ. O PostgreSQL sobe vazio: cada API cria o próprio schema, as tabelas e a configuração padrão na subida, pelo SQLAlchemy (sem migrations).
-- O serviço de **provedores simulados** (mocks): Provedor A (JSON) e Provedor B (XML) para consulta e boleto, gateways de cartão e PIX, antifraude e bancos liquidantes. Cada um pode simular demora, indisponibilidade e os outros resultados descritos no `AGENTS.md` do [fetch-strategies](https://github.com/TicoSmartSolutions/fetch-strategies/blob/main/AGENTS.md) e do [payment-strategies](https://github.com/TicoSmartSolutions/payment-strategies/blob/main/AGENTS.md), por variáveis no `.env`.
+- O serviço de **provedores simulados** (mocks): Provedor A (JSON) e Provedor B (XML) para consulta e boleto, gateways de cartão e PIX, antifraude e bancos liquidantes. Cada um pode simular demora, indisponibilidade e os outros resultados descritos no `AGENTS.md` do [fetch-strategies](https://github.com/TicoSmartSolutions/fetch-strategies/blob/main/AGENTS.md) e do [payment-strategies](https://github.com/TicoSmartSolutions/payment-strategies/blob/main/AGENTS.md), por variáveis no `.env`. Detalhes em [Provedores simulados](#provedores-simulados).
 
 Os serviços escolhem o Adapter das filas pela variável `MESSAGE_BROKER=rabbitmq`, a única implementada na primeira entrega.
 
@@ -31,6 +31,37 @@ Como cada peça é montada no RabbitMQ:
 | Um item por vez em cada protocolo (`settlement.requested`) | Exchange por hash do protocolo (consistent hash), com um consumidor ativo por fila |
 | Entrega agendada (`Scheduler`) | Mensagem com atraso (plugin `delayed message exchange`) |
 | Segredos | Arquivo `.env`, fora do Git, com um `.env.example` versionado |
+
+## Provedores simulados
+
+Fazem o papel dos parceiros externos (provedores de consulta, gateways, antifraude e bancos), para rodar o fluxo completo sem contrato nem custo. São o único código de aplicação deste repositório e não têm regra de negócio: só devolvem respostas prontas ou as falhas configuradas.
+
+- **Onde fica:** pasta `mocks/`, com o próprio `Dockerfile`. Feito em Python com FastAPI, a mesma linguagem dos serviços.
+- **Como sobe:** um container só, `mock-providers`, na porta `8090`. Fica só na rede interna do Docker Compose (não é aberto para fora, como os parceiros reais não são nossos).
+- **Quem chama:** o `fetch-strategies` (Provedor A e Provedor B) e o `payment-strategies` (gateways, antifraude e bancos), sempre por HTTP. Assim o timeout e a indisponibilidade acontecem de verdade, pela rede.
+- **Dados:** os débitos devolvidos ficam em arquivos de exemplo em `mocks/data/`, com os dados do [task.pdf](https://github.com/TicoSmartSolutions/mcp/blob/main/docs/task.pdf). Os dois provedores devolvem os mesmos débitos, cada um no seu formato.
+
+Cada parceiro tem um prefixo de rota próprio:
+
+| Parceiro | Prefixo | Formato |
+|---|---|---|
+| Provedor A (consulta e boleto) | `/provider-a` | JSON |
+| Provedor B (consulta e boleto) | `/provider-b` | XML |
+| Gateway de cartão | `/card-gateway` | JSON |
+| Gateway de PIX | `/pix-gateway` | JSON |
+| Antifraude | `/antifraud` | JSON |
+| Bancos liquidantes | `/banks/{banco}` | JSON |
+
+O comportamento de cada parceiro é escolhido no `.env`, com o padrão `MOCK_<PARCEIRO>_<O_QUE>`. Sem variável, o parceiro responde com sucesso. Exemplos:
+
+| Variável | Valores | Efeito |
+|---|---|---|
+| `MOCK_PROVIDER_A_FAILURE` | `none`, `slow`, `unavailable` | Responde normal, demora acima do timeout ou devolve erro 503 |
+| `MOCK_PROVIDER_A_DELAY_MS` | Número (ex.: `5000`) | Demora usada no modo `slow` |
+| `MOCK_PROVIDER_A_BILL_RESULT` | `ok`, `amount_changed`, `already_paid` | Boleto normal, débito que mudou de valor ou que já foi pago |
+| `MOCK_PROVIDER_B_*` | Os mesmos do Provedor A | Idem, para o Provedor B |
+
+As variáveis dos gateways, do antifraude e dos bancos seguem o mesmo padrão, com os resultados da tabela "Simulação dos parceiros" do [payment-strategies](https://github.com/TicoSmartSolutions/payment-strategies/blob/main/AGENTS.md). A lista completa fica no `local/.env.example`.
 
 ## Produção (melhoria futura)
 
