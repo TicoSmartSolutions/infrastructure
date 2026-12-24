@@ -1,0 +1,320 @@
+# Complete local environment: base infrastructure (RabbitMQ, PostgreSQL, Redis), the mock
+# partners and every application service of the platform.
+#
+# Usage (from the repository root; the sibling repositories must sit next to this one,
+# because every build uses them as build contexts):
+#   cp -n local/.env.example local/.env
+#   docker compose -f local/docker-compose.yml up -d --build --wait
+#
+# Published ports, all bound to 127.0.0.1 (RNF-1): api-gateway 8000, frontend-web 5173,
+# card tokenization 8091 and the RabbitMQ management UI 15672. Everything else stays on the
+# internal network. To reach AMQP, PostgreSQL and Redis from the host (e.g. integration
+# tests), add the opt-in override:
+#   docker compose -f local/docker-compose.yml -f local/docker-compose.host-ports.yml up -d --wait
+#
+# Relative build paths are resolved from this file's folder (local/), so "../.." is the
+# workspace that holds all repositories.
+
+name: vehicle-debts
+
+# Settings shared by the application services (YAML anchors, merged with "<<").
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+
+# Messaging variables read by the shared library's MessageBus factory.
+x-messaging-env: &messaging-env
+  MESSAGE_BROKER: ${MESSAGE_BROKER:-rabbitmq}
+  RABBITMQ_URL: ${RABBITMQ_URL:?set RABBITMQ_URL in local/.env}
+
+# Waits for the queues and exchanges to exist before a service starts consuming/publishing.
+x-needs-topology: &needs-topology
+  rabbitmq-topology:
+    condition: service_healthy
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.4-management
+    hostname: rabbitmq # fixed node name keeps the data volume usable across recreations
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?set RABBITMQ_DEFAULT_USER in local/.env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?set RABBITMQ_DEFAULT_PASS in local/.env}
+    ports:
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_HOST_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 10s
+
+  # One-shot job: imports the topology (exchanges, queues, DLX/DLQs, bindings) through the
+  # management API. Importing the same definitions again is idempotent, so it runs on every
+  # start. It is not done with `load_definitions` because that would stop RabbitMQ from
+  # seeding the default user from RABBITMQ_DEFAULT_USER/PASS.
+  # After the import the container stays idle and reports healthy, so `up --wait` works on
+  # every run (a container that exits is treated as a failure by `--wait`). Services that
+  # need the queues should use `depends_on: rabbitmq-topology: {condition: service_healthy}`.
+  rabbitmq-topology:
+    image: rabbitmq:4.4-management
+    init: true # forwards SIGTERM to `sleep`, so `down` is not delayed
+    restart: "no"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQADMIN_TARGET_HOST: rabbitmq
+      RABBITMQADMIN_TARGET_PORT: "15672"
+      RABBITMQADMIN_USERNAME: ${RABBITMQ_DEFAULT_USER:?set RABBITMQ_DEFAULT_USER in local/.env}
+      RABBITMQADMIN_PASSWORD: ${RABBITMQ_DEFAULT_PASS:?set RABBITMQ_DEFAULT_PASS in local/.env}
+    volumes:
+      - ./rabbitmq/definitions.json:/definitions.json:ro
+    entrypoint: ["sh", "-ec"]
+    command:
+      - >-
+        rm -f /tmp/topology-ready &&
+        rabbitmqadmin --non-interactive definitions import --file /definitions.json &&
+        touch /tmp/topology-ready &&
+        exec sleep infinity
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/topology-ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    # Sem DETAIL nos erros: uma violação de unicidade gravaria a placa completa no log.
+    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in local/.env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in local/.env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in local/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Redis is only a cache and a rate-limit counter: no persistence needed.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # --- Simulated partners ---------------------------------------------------------------
+  # 8090 (all partners) is internal; 8091 (card tokenization only, called by the browser) is
+  # published on 127.0.0.1. Behavior is read from MOCK_* on each request, so changing a value
+  # in local/.env and running `docker compose up -d mock-providers` is enough.
+  mock-providers:
+    <<: *service-defaults
+    build:
+      context: ../mocks
+    ports:
+      - "127.0.0.1:${MOCK_TOKENIZATION_HOST_PORT:-8091}:8091"
+    environment:
+      WEBHOOK_BASE_URL: ${WEBHOOK_BASE_URL:-http://api-gateway:8000}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
+      WEBHOOK_SECRET_CARD_A: ${WEBHOOK_SECRET_CARD_A:?set WEBHOOK_SECRET_CARD_A in local/.env}
+      WEBHOOK_SECRET_CARD_B: ${WEBHOOK_SECRET_CARD_B:?set WEBHOOK_SECRET_CARD_B in local/.env}
+      WEBHOOK_SECRET_PIX_A: ${WEBHOOK_SECRET_PIX_A:?set WEBHOOK_SECRET_PIX_A in local/.env}
+      WEBHOOK_SECRET_PIX_B: ${WEBHOOK_SECRET_PIX_B:?set WEBHOOK_SECRET_PIX_B in local/.env}
+      MOCK_PROVIDER_A_FAILURE: ${MOCK_PROVIDER_A_FAILURE:-none}
+      MOCK_PROVIDER_A_DELAY_MS: ${MOCK_PROVIDER_A_DELAY_MS:-5000}
+      MOCK_PROVIDER_A_BILL_RESULT: ${MOCK_PROVIDER_A_BILL_RESULT:-ok}
+      MOCK_PROVIDER_B_FAILURE: ${MOCK_PROVIDER_B_FAILURE:-none}
+      MOCK_PROVIDER_B_DELAY_MS: ${MOCK_PROVIDER_B_DELAY_MS:-5000}
+      MOCK_PROVIDER_B_BILL_RESULT: ${MOCK_PROVIDER_B_BILL_RESULT:-ok}
+      MOCK_CARD_A_RESULT: ${MOCK_CARD_A_RESULT:-approve}
+      MOCK_CARD_A_CHARGEBACK: ${MOCK_CARD_A_CHARGEBACK:-false}
+      MOCK_CARD_A_DELAY_MS: ${MOCK_CARD_A_DELAY_MS:-5000}
+      MOCK_CARD_B_RESULT: ${MOCK_CARD_B_RESULT:-approve}
+      MOCK_CARD_B_CHARGEBACK: ${MOCK_CARD_B_CHARGEBACK:-false}
+      MOCK_CARD_B_DELAY_MS: ${MOCK_CARD_B_DELAY_MS:-5000}
+      MOCK_PIX_A_RESULT: ${MOCK_PIX_A_RESULT:-confirm}
+      MOCK_PIX_A_CONFIRM_DELAY_MS: ${MOCK_PIX_A_CONFIRM_DELAY_MS:-3000}
+      MOCK_PIX_B_RESULT: ${MOCK_PIX_B_RESULT:-confirm}
+      MOCK_PIX_B_CONFIRM_DELAY_MS: ${MOCK_PIX_B_CONFIRM_DELAY_MS:-3000}
+      MOCK_ANTIFRAUD_PRIMARY_RESULT: ${MOCK_ANTIFRAUD_PRIMARY_RESULT:-approve}
+      MOCK_ANTIFRAUD_SECONDARY_RESULT: ${MOCK_ANTIFRAUD_SECONDARY_RESULT:-approve}
+      MOCK_BANK_A_RESULT: ${MOCK_BANK_A_RESULT:-pay}
+      MOCK_BANK_A_REOPEN_SECONDS: ${MOCK_BANK_A_REOPEN_SECONDS:-60}
+      MOCK_BANK_B_RESULT: ${MOCK_BANK_B_RESULT:-pay}
+      MOCK_BANK_B_REOPEN_SECONDS: ${MOCK_BANK_B_REOPEN_SECONDS:-60}
+
+  # --- Application services -------------------------------------------------------------
+  # Every build receives the shared library as the named context "common".
+  fetcher-orchestrator-api:
+    <<: *service-defaults
+    build:
+      context: ../../fetcher-orchestrator-api
+      additional_contexts:
+        common: ../../vehicle-debts-common
+    depends_on:
+      <<: *needs-topology
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *messaging-env
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in local/.env}
+
+  debts-search-api:
+    <<: *service-defaults
+    build:
+      context: ../../debts-search-api
+      additional_contexts:
+        common: ../../vehicle-debts-common
+    depends_on:
+      <<: *needs-topology
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *messaging-env
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in local/.env}
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL in local/.env}
+      REFERENCE_DATE: ${REFERENCE_DATE:-}
+
+  # One image, two deployments: the HTTP checkout and the settlement worker.
+  checkout:
+    <<: *service-defaults
+    image: vehicle-debts/payment-strategies:local
+    build:
+      context: ../../payment-strategies
+      additional_contexts:
+        common: ../../vehicle-debts-common
+    depends_on:
+      <<: *needs-topology
+      mock-providers:
+        condition: service_healthy
+    environment:
+      <<: *messaging-env
+      MOCK_PROVIDERS_URL: ${MOCK_PROVIDERS_URL:?set MOCK_PROVIDERS_URL in local/.env}
+      WEBHOOK_SECRET_CARD_A: ${WEBHOOK_SECRET_CARD_A:?set WEBHOOK_SECRET_CARD_A in local/.env}
+      WEBHOOK_SECRET_CARD_B: ${WEBHOOK_SECRET_CARD_B:?set WEBHOOK_SECRET_CARD_B in local/.env}
+      WEBHOOK_SECRET_PIX_A: ${WEBHOOK_SECRET_PIX_A:?set WEBHOOK_SECRET_PIX_A in local/.env}
+      WEBHOOK_SECRET_PIX_B: ${WEBHOOK_SECRET_PIX_B:?set WEBHOOK_SECRET_PIX_B in local/.env}
+    # The image has no HEALTHCHECK (it is shared with the worker), so it is declared here.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/health', timeout=2)
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+  # Same image as the checkout (built once), another command. It has no HTTP port, so there is
+  # no healthcheck: `restart` brings it back and `--wait` only waits for it to be running.
+  settlement-worker:
+    <<: *service-defaults
+    image: vehicle-debts/payment-strategies:local
+    pull_policy: never # the image is built by the "checkout" service
+    command: ["python", "-m", "apps.settlement_worker.main"]
+    depends_on:
+      <<: *needs-topology
+      checkout:
+        condition: service_healthy # guarantees the shared image exists and the code boots
+      mock-providers:
+        condition: service_healthy
+    environment:
+      <<: *messaging-env
+      MOCK_PROVIDERS_URL: ${MOCK_PROVIDERS_URL:?set MOCK_PROVIDERS_URL in local/.env}
+
+  payments-api:
+    <<: *service-defaults
+    build:
+      context: ../../payments-api
+      additional_contexts:
+        common: ../../vehicle-debts-common
+    depends_on:
+      <<: *needs-topology
+      postgres:
+        condition: service_healthy
+      debts-search-api:
+        condition: service_healthy
+      checkout:
+        condition: service_healthy
+    environment:
+      <<: *messaging-env
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in local/.env}
+      REFERENCE_DATE: ${REFERENCE_DATE:-}
+      DEBTS_SEARCH_URL: ${DEBTS_SEARCH_URL:?set DEBTS_SEARCH_URL in local/.env}
+      CHECKOUT_URL: ${CHECKOUT_URL:?set CHECKOUT_URL in local/.env}
+
+  # Consumes debts.search.requested and bills.requested; talks to the orchestrator and the mocks.
+  fetch-strategies:
+    <<: *service-defaults
+    build:
+      context: ../../fetch-strategies
+      additional_contexts:
+        common: ../../vehicle-debts-common
+    depends_on:
+      <<: *needs-topology
+      fetcher-orchestrator-api:
+        condition: service_healthy
+      mock-providers:
+        condition: service_healthy
+    environment:
+      <<: *messaging-env
+      ORCHESTRATOR_URL: ${ORCHESTRATOR_URL:?set ORCHESTRATOR_URL in local/.env}
+      MOCK_PROVIDERS_URL: ${MOCK_PROVIDERS_URL:?set MOCK_PROVIDERS_URL in local/.env}
+      FETCH_STRATEGIES_REPLICAS: ${FETCH_STRATEGIES_REPLICAS:-1}
+
+  # The only public entry point of the APIs. /internal/* is never routed.
+  api-gateway:
+    <<: *service-defaults
+    build:
+      context: ../../api-gateway
+      additional_contexts:
+        common: ../../vehicle-debts-common
+    ports:
+      - "127.0.0.1:${GATEWAY_HOST_PORT:-8000}:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      debts-search-api:
+        condition: service_healthy
+      payments-api:
+        condition: service_healthy
+      checkout:
+        condition: service_healthy
+    environment:
+      REDIS_URL: ${REDIS_URL:?set REDIS_URL in local/.env}
+      DEBTS_SEARCH_URL: ${DEBTS_SEARCH_URL:?set DEBTS_SEARCH_URL in local/.env}
+      PAYMENTS_URL: ${PAYMENTS_URL:?set PAYMENTS_URL in local/.env}
+      CHECKOUT_URL: ${CHECKOUT_URL:?set CHECKOUT_URL in local/.env}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-120}
+      WEBHOOK_RATE_LIMIT_PER_MINUTE: ${WEBHOOK_RATE_LIMIT_PER_MINUTE:-600}
+
+  # Vite embeds VITE_* at build time, so they are build args (public, host-reachable URLs).
+  frontend-web:
+    <<: *service-defaults
+    build:
+      context: ../../frontend-web
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
+        VITE_GATEWAY_SDK_URL: ${VITE_GATEWAY_SDK_URL:-http://localhost:8091}
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5173}:5173"
+
+volumes:
+  rabbitmq_data:
+  postgres_data:

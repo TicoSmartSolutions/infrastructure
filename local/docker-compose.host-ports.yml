@@ -1,0 +1,19 @@
+# Opt-in override: publishes AMQP, PostgreSQL and Redis on 127.0.0.1 ONLY, for
+# host-side development and integration tests. Not used by the default flow.
+#
+#   docker compose -f local/docker-compose.yml -f local/docker-compose.host-ports.yml up -d --wait
+#
+# Change the host ports in local/.env when the defaults are already taken.
+
+services:
+  rabbitmq:
+    ports:
+      - "127.0.0.1:${RABBITMQ_AMQP_HOST_PORT:-5672}:5672"
+
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"

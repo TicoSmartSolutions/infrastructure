@@ -1,0 +1,36 @@
+[project]
+name = "mock-providers"
+version = "0.1.0"
+description = "Simulated external partners (debt providers, gateways, antifraud and banks)."
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.30,<1",
+    "defusedxml>=0.7.1,<1",
+    "httpx>=0.27,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.6",
+    "pytest>=8",
+]
+
+# The project is a deployable app, not a library: `pip install .` only installs
+# the dependencies and the source is copied next to the entrypoint.
+[tool.setuptools]
+packages = []
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

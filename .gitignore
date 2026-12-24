@@ -1,3 +1,15 @@
+# Local environment secrets (the versioned template is local/.env.example)
+local/.env
+.env
+
+# Python (mocks/)
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+
 # Local .terraform directories
 .terraform/
 
