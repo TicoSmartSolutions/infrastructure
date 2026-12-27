@@ -276,6 +276,9 @@ services:
       ORCHESTRATOR_URL: ${ORCHESTRATOR_URL:?set ORCHESTRATOR_URL in local/.env}
       MOCK_PROVIDERS_URL: ${MOCK_PROVIDERS_URL:?set MOCK_PROVIDERS_URL in local/.env}
       FETCH_STRATEGIES_REPLICAS: ${FETCH_STRATEGIES_REPLICAS:-1}
+      # A slow provider is awaited for up to 120 s, so each message holds a slot for a long time.
+      # With the default of 10, ten simultaneous slow searches would block the worker.
+      RABBITMQ_PREFETCH_COUNT: 50
 
   # The only public entry point of the APIs. /internal/* is never routed.
   api-gateway:

@@ -122,8 +122,8 @@ O comportamento de cada parceiro é escolhido no `.env`, com o padrão `MOCK_<PA
 
 | Variável | Valores | Efeito |
 |---|---|---|
-| `MOCK_PROVIDER_A_FAILURE` | `none`, `slow`, `unavailable` | Responde normal, demora acima do timeout ou devolve erro 503 |
-| `MOCK_PROVIDER_A_DELAY_MS` | Número (ex.: `5000`) | Demora usada no modo `slow` |
+| `MOCK_PROVIDER_A_FAILURE` | `none`, `slow`, `unavailable` | Responde normal, demora `MOCK_PROVIDER_A_DELAY_MS` ou devolve erro 503 |
+| `MOCK_PROVIDER_A_DELAY_MS` | Número (ex.: `5000`) | Demora usada no modo `slow`. Na consulta de débitos o provedor é esperado por até 120 s: com `30000` a resposta vem do mesmo provedor; só acima de `120000` (ex.: `150000`) há timeout e troca de provedor |
 | `MOCK_PROVIDER_A_BILL_RESULT` | `ok`, `amount_changed`, `already_paid` | Boleto normal, débito que mudou de valor ou que já foi pago |
 | `MOCK_PROVIDER_B_*` | Os mesmos do Provedor A | Idem, para o Provedor B |
 
