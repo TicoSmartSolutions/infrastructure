@@ -27,8 +27,15 @@ Sem `vehicle-debts-common` ao lado, o build dos serviços Python falha.
 Na raiz deste repositório:
 
 ```bash
-cp -n local/.env.example local/.env      # só na primeira vez; os segredos do exemplo são falsos
+# só na primeira vez; os segredos do exemplo são falsos
+cp -n local/.env.example local/.env
+# subir os serviços
 docker compose -f local/docker-compose.yml up -d --build --wait
+# verificar logs
+docker compose -f local/docker-compose.yml logs <serviço> -f
+docker compose -f local/docker-compose.yml logs api-gateway debts-search-api fetcher-orchestrator-api fetch-strategies payments-api checkout settlement-worker | grep -F '<protocol_id>'
+# consultar bd
+docker compose -f local/docker-compose.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT ..."'
 ```
 
 O `--wait` só termina quando todos os serviços estão saudáveis (cerca de 35 s com as imagens em cache; o primeiro build leva alguns minutos). O PostgreSQL sobe vazio e cada API cria o próprio schema, as tabelas e a configuração padrão na subida; a topologia das filas é importada pelo job `rabbitmq-topology`. Nada mais precisa ser feito.
@@ -56,14 +63,13 @@ Datas de referência: o `.env.example` fixa `REFERENCE_DATE=2024-05-10`, então 
 ### Consulta e opções de pagamento
 
 ```bash
-curl -s -X POST localhost:8000/api/v1/consultas -H 'Content-Type: application/json' \
-  -d '{"placa":"ABC1234"}'
+curl -s -X POST localhost:8000/api/v1/consultas -H 'Content-Type: application/json' -d '{"placa":"ABC1234"}'
 ```
 
 Uma placa **sem resultado em cache** devolve **202** na hora, sem esperar o provedor, com o `protocolo` e a `mensagem` "Em breve você será notificado quando seus débitos estiverem prontos.". Consulte `GET /api/v1/consultas/{protocolo}` até vir 200 (o frontend faz isso a cada 2 s):
 
 ```bash
-PROTOCOLO=<protocolo devolvido pelo POST>
+PROTOCOLO=<protocolo devolvido pelo POST> ou <PLACA>
 curl -s localhost:8000/api/v1/consultas/$PROTOCOLO
 ```
 
