@@ -56,131 +56,146 @@ docker compose -f local/docker-compose.yml down        # para, mantém os dados
 docker compose -f local/docker-compose.yml down -v     # para e apaga os volumes (banco e filas)
 ```
 
-## Testar os fluxos com `curl`
+## Testando os fluxos no frontend
 
-Datas de referência: o `.env.example` fixa `REFERENCE_DATE=2024-05-10`, então os valores abaixo são os do caso de aceitação (IPVA 1500,00 → 1800,00; MULTA 300,50 → 555,93; `TOTAL` 2355,93, PIX 2238,13).
+Com o ambiente no ar, abra <http://localhost:5173>. Tudo é feito pela tela. O terminal só serve para mudar o comportamento dos parceiros simulados e conferir os logs.
 
-### Consulta e opções de pagamento
+### Antes de começar
+
+- **Use uma placa nova a cada cenário** (formato `ABC1234` ou `ABC1D23`). O resultado fica em cache por 25 min e um débito só pode estar em um pedido ativo ou pago. Qualquer placa válida recebe os mesmos débitos.
+- **Valores esperados** (o `.env.example` fixa `REFERENCE_DATE=2024-05-10`): IPVA R$ 1.500,00 → R$ 1.800,00; multa R$ 300,50 → R$ 555,93; total R$ 2.355,93 (R$ 2.238,13 no PIX).
+- **Cartão de teste:** número `5395284776171862`, nome `Maria Silva`, validade `12` / `2030`, código `123`.
+- **Erros:** a tela mostra o "Código de rastreio", que é o `trace_id` (ver [Rastrear um fluxo](#rastrear-um-fluxo-pelo-trace_id)).
+
+### Mudar o comportamento dos parceiros
+
+Os cenários de falha usam as variáveis `MOCK_*` (lista completa no `.env.example`). Edite o `local/.env` e recrie só o mock:
 
 ```bash
-curl -s -X POST localhost:8000/api/v1/consultas -H 'Content-Type: application/json' -d '{"placa":"ABC1234"}'
+docker compose -f local/docker-compose.yml up -d mock-providers
 ```
 
-Uma placa **sem resultado em cache** devolve **202** na hora, sem esperar o provedor, com o `protocolo` e a `mensagem` "Em breve você será notificado quando seus débitos estiverem prontos.". Consulte `GET /api/v1/consultas/{protocolo}` até vir 200 (o frontend faz isso a cada 2 s):
+Também dá para passar a variável só no comando, sem editar o arquivo (para voltar, rode o comando sem ela):
 
 ```bash
-PROTOCOLO=<protocolo devolvido pelo POST> ou <PLACA>
-curl -s localhost:8000/api/v1/consultas/$PROTOCOLO
+MOCK_PROVIDER_A_FAILURE=unavailable docker compose -f local/docker-compose.yml up -d mock-providers
 ```
 
-Enquanto a busca não termina, o `GET` devolve 202 com o mesmo `protocolo`. Quando termina, devolve 200 com `protocolo`, `debitos`, `resumo` e `pagamentos` (`opcoes`: `TOTAL`, `SOMENTE_IPVA`, `SOMENTE_MULTAS`, com PIX e 1x a 12x). Com o padrão do mock (sem atraso), isso leva poucos segundos.
+Depois de cada cenário, volte ao padrão e espere cerca de 30 s: o circuit breaker de um parceiro que falhou pode continuar aberto.
 
-Para ver o 202 por mais tempo, deixe o `MOCK_PROVIDER_A_FAILURE=slow` com `MOCK_PROVIDER_A_DELAY_MS=30000` que é o delay do provedor. O Provedor A é **esperado** (até 120 s): o resultado vem dele, em cerca de 30 s, sem chamada ao B.
+### 1. Consulta de débitos
 
-Se consultar a mesma placa de novo **antes** de a busca terminar, o `POST` devolve 202 com o **mesmo `protocolo`** e a mensagem "Sua consulta já está em andamento. Em breve você será notificado.". Os provedores não são chamados outra vez.
+1. Na tela inicial, preencha **Placa do veículo** e clique em **Consultar débitos**.
+2. A tela mostra o **Protocolo** e o aviso "Em breve você será notificado quando seus débitos estiverem prontos.". Ela se atualiza sozinha a cada 2 s.
+3. Em poucos segundos aparecem a tabela **Débitos**, o **Resumo** e **Como você quer pagar?**, com PIX e parcelas no cartão.
 
-Se quiser ver a troca de provedor caso o primeiro falhe use `MOCK_PROVIDER_A_FAILURE=unavailable` e `MOCK_PROVIDER_B_FAILURE=none`.
+| Outro teste | O que a tela mostra |
+|---|---|
+| Consultar a placa `ZZZ0000` | "Nenhum débito encontrado" |
+| Consultar uma placa incompleta, como `ABC12` | "Placa inválida. Use o formato ABC1234 ou ABC1D23." |
+| Copiar o protocolo, voltar à tela inicial e usar **Já tem um protocolo?** → **Ver consulta** | O mesmo resultado, mesmo depois de o cache expirar |
 
-Para ver a troca de provedor por **timeout**, deixe o `MOCK_PROVIDER_A_FAILURE=slow` com `MOCK_PROVIDER_A_DELAY_MS=150000`: o Provedor A é esperado por 120 s, o tempo estoura (sem nova tentativa) e a busca segue para o B, que responde na hora. O `GET` devolve 200 com os dados do B em cerca de 2 min. A busca que passar de 300 s termina com erro (502 `PROVEDORES_INDISPONIVEIS`).
+O pagamento só é aceito até 30 min depois da resposta do provedor. Depois disso, a tela pede uma nova consulta.
 
-Para ver a **notificação**, faça o `POST` com o Provedor A em 30 s (ou 150 s) e **não consulte** o `GET` (é o mesmo que fechar a página). Cerca de 10 s depois de a busca terminar sem ninguém ter lido o resultado, o `debts-search-api` registra um aviso (só em log, sem e-mail nem push, com a placa mascarada), uma vez por busca:
+### 2. Consulta demorada e aviso de resultado não lido
 
-```sh
+Variáveis: `MOCK_PROVIDER_A_FAILURE=slow` e `MOCK_PROVIDER_A_DELAY_MS=30000`.
+
+1. Consulte uma placa nova. A tela fica aguardando por cerca de 30 s.
+2. Antes de terminar, abra outra aba e consulte a mesma placa. A tela mostra "Sua consulta já está em andamento. Em breve você será notificado.", com o mesmo protocolo. Os provedores não são chamados de novo.
+3. Depois de cerca de 30 s, o resultado aparece.
+4. Para ver o aviso, consulte outra placa nova e **feche a aba** logo em seguida. Cerca de 40 s depois, o aviso aparece uma vez no log (não há e-mail nem push):
+
+```bash
 docker compose -f local/docker-compose.yml logs debts-search-api | grep search_notification
 ```
 
-Se alguém ler o resultado antes disso (pelo `GET` por protocolo ou por uma nova consulta da placa), não há aviso.
+Com a tela aberta não há aviso, porque ela lê o resultado assim que fica pronto.
 
-A **busca por protocolo** vale a qualquer momento: `GET /api/v1/consultas/{protocolo}` devolve o resultado concluído mesmo depois do cache da placa expirar (na tela inicial há um campo para o protocolo). Só o pagamento tem limite: 30 min depois da resposta do provedor.
+### 3. Falhas dos provedores de débitos
 
-Se os dois provedores falharem, devolve **502**. Para ver a falha, deixe A e B fora com `MOCK_PROVIDER_A_FAILURE=unavailable` e `MOCK_PROVIDER_B_FAILURE=unavailable`.
+| Cenário | Variáveis | O que a tela mostra |
+|---|---|---|
+| Provedor A fora do ar | `MOCK_PROVIDER_A_FAILURE=unavailable` | Resultado normal em poucos segundos, vindo do Provedor B |
+| Provedor A lento além do limite | `MOCK_PROVIDER_A_FAILURE=slow` e `MOCK_PROVIDER_A_DELAY_MS=150000` | Aguarda o A por 120 s e, em cerca de 2 min, mostra o resultado do B |
+| Os dois fora do ar | `MOCK_PROVIDER_A_FAILURE=unavailable` e `MOCK_PROVIDER_B_FAILURE=unavailable` | "Não foi possível obter a consulta", com o protocolo |
 
-Qualquer placa válida recebe os mesmos débitos; `ZZZ0000` devolve lista vazia. O resultado fica em cache por 25 minutos: nesse prazo, uma nova consulta da mesma placa devolve 200 na hora. Para repetir os cenários de demora ou de notificação com a mesma placa, use outra placa ou espere o cache expirar.
-
-
-
-### Pedido com PIX (confirmação por webhook)
-
-```bash
-PROTOCOLO=<protocolo da consulta>
-curl -s -X POST localhost:8000/api/v1/pedidos -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $(uuidgen)" \
-  -d "{\"protocolo\":\"$PROTOCOLO\",\"opcao\":\"TOTAL\",\"pagamento\":{\"forma\":\"PIX\"}}"
-```
-
-Responde 201 com `AGUARDANDO_PAGAMENTO` e o `pix_copia_e_cola`. Cerca de 3 s depois o mock do PIX chama o webhook (assinado, via `api-gateway` → `checkout`), o pedido vai para `EM_LIQUIDACAO` e, item a item, para `LIQUIDADO`:
+A troca de provedor não aparece na tela. Para conferir:
 
 ```bash
-curl -s localhost:8000/api/v1/pedidos/<pedido_id>
+docker compose -f local/docker-compose.yml logs fetcher-orchestrator-api fetch-strategies | grep <protocolo>
 ```
 
-Para validar a mudança de provedor devido a `MOCK_PIX_A_RESULT=technical_failure` pode executar o log abaixo:
+No último cenário, volte ao padrão, espere cerca de 30 s e clique em **Tentar novamente** para refazer a busca.
 
-```sh
-docker compose -f local/docker-compose.yml logs checkout | grep -E "trying the next one|checkout finished"
+### 4. Opções de pagamento indisponíveis
 
-docker compose -f local/docker-compose.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT o.plate, a.gateway, a.status, a.created_at FROM payments.payment_attempts a JOIN payments.orders o ON o.id = a.order_id ORDER BY a.created_at DESC LIMIT 5;"'
-```
+1. Pare o serviço de pagamentos: `docker compose -f local/docker-compose.yml stop payments-api`.
+2. Consulte uma placa nova. Os débitos aparecem, mas no lugar das opções a tela mostra "Opções de pagamento indisponíveis".
+3. Suba o serviço: `docker compose -f local/docker-compose.yml start payments-api`.
+4. Espere cerca de 30 s e clique em **Tentar novamente**.
 
-### Pedido com cartão de crédito
+### 5. Pagamento com PIX
+
+1. No resultado da consulta, escolha o que pagar e clique em **Ir para o pagamento**.
+2. Escolha **PIX** e clique em **Gerar PIX**.
+3. A tela **Pedido** mostra "Aguardando pagamento" e o código em **Pague com PIX**. Não precisa pagar: o mock confirma sozinho em cerca de 3 s (`MOCK_PIX_A_CONFIRM_DELAY_MS=3000`), por webhook.
+4. A situação passa para "Pagamento confirmado, quitando os débitos" e depois "Débitos quitados". Cada débito vai de "Na fila" até "Quitado".
+
+| Cenário | Variáveis | O que a tela mostra |
+|---|---|---|
+| Troca de gateway | `MOCK_PIX_A_RESULT=technical_failure` | Igual ao fluxo normal; o PIX é gerado no `pix-b` |
+| Os dois gateways fora | `MOCK_PIX_A_RESULT=technical_failure` e `MOCK_PIX_B_RESULT=technical_failure` | "Aguardando pagamento" sem código, o motivo "O gateway de pagamento está indisponível. Tente novamente." e **Pagar novamente** |
+| PIX não confirmado | `MOCK_PIX_A_RESULT=never_confirm` | Fica em "Aguardando pagamento" e, depois de 30 min, "Expirado" |
+
+A troca de gateway não aparece na tela. Para conferir:
 
 ```bash
-curl -s localhost:8000/api/v1/pagamentos/gateway-cartao            # {"gateway":"card-a"}
-curl -s -X POST localhost:8091/card-gateway/card-a/tokens -H 'Content-Type: application/json' \
-  -d '{"number":"5395284776171862","holder_name":"Maria Silva","expiry_month":12,"expiry_year":2030,"cvv":"123"}'
-curl -s -X POST localhost:8000/api/v1/pedidos -H 'Content-Type: application/json' \
-  -H "Idempotency-Key: $(uuidgen)" \
-  -d "{\"protocolo\":\"$PROTOCOLO\",\"opcao\":\"SOMENTE_IPVA\",\"pagamento\":{\"forma\":\"CARTAO_CREDITO\",\"parcelas\":6,\"gateway\":\"card-a\",\"token_cartao\":\"<token>\"}}"
+docker compose -f local/docker-compose.yml logs checkout | grep "gateway failed before charging"
 ```
 
-A aprovação é imediata (`EM_LIQUIDACAO`, parcela de 347,91). Com `MOCK_CARD_A_RESULT=technical_failure`, o pedido volta `AGUARDANDO_PAGAMENTO` com `proximo_gateway: "card-b"`: tokenize o cartão em `card-b` e repita com `POST /api/v1/pedidos/{id}/pagamentos` (mesmo corpo de `pagamento`, novo `Idempotency-Key`). Com `decline`, o pedido fica `RECUSADO`.
+Com os dois gateways fora, volte ao padrão, espere cerca de 30 s e use **Pagar novamente** no mesmo pedido.
 
-Para simular um chargeback coloque o `MOCK_CARD_A_RESULT=approve` e `MOCK_CARD_A_CHARGEBACK=true` e faz a consulta normal e pague com o cartão. O chargeback não aparece na tela nem muda o status do pedido. Cerca de 3s depois da aprovação ele só preenche `chargeback_at` e gera um log, e a liquidação segue normalmente, podemos ver as evidencias nos comandos abaixo:
+### 6. Pagamento com cartão de crédito
 
-```sh
+1. Clique em **Ir para o pagamento** e escolha **Somente IPVA** e **Cartão de crédito**.
+2. Preencha o cartão de teste, escolha 6 parcelas (R$ 347,91 cada) e clique em **Pagar com cartão**.
+3. A aprovação é imediata: "Pagamento confirmado, quitando os débitos" e depois "Débitos quitados".
+
+O navegador envia o número do cartão direto à tokenização (porta 8091). A API recebe só o token.
+
+| Cenário | Variáveis | O que a tela mostra |
+|---|---|---|
+| Troca de gateway | `MOCK_CARD_A_RESULT=technical_failure` | Aprovado normalmente: o frontend tokeniza de novo no `card-b` e repete sozinho |
+| Os dois gateways fora | `MOCK_CARD_A_RESULT=technical_failure` e `MOCK_CARD_B_RESULT=technical_failure` | "Aguardando pagamento" com o motivo e **Pagar novamente** |
+| Cartão recusado | `MOCK_CARD_A_RESULT=decline` | "Pagamento recusado", na própria tela de pagamento. O `card-b` não é tentado |
+| Chargeback | `MOCK_CARD_A_RESULT=approve` e `MOCK_CARD_A_CHARGEBACK=true` | Nada muda: o pedido é quitado normalmente |
+
+Para conferir a troca de gateway, abra a aba **Rede** do navegador (F12): há uma tokenização no `card-a`, outra no `card-b` e um segundo pedido de pagamento.
+
+O chargeback chega cerca de 3 s depois da aprovação. Ele só preenche `chargeback_at` e gera um log:
+
+```bash
 docker compose -f local/docker-compose.yml logs payments-api | grep chargeback_received
 
 docker compose -f local/docker-compose.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT plate, status, chargeback_at FROM payments.orders WHERE chargeback_at IS NOT NULL;"'
 ```
 
-> Um débito de uma placa só pode estar em um pedido ativo ou pago (409 `DEBITO_JA_EM_PEDIDO`). Para repetir a demonstração, use outra placa ou apague o banco com `down -v`.
+### 7. Análise antifraude
 
-### Simular falhas dos parceiros
-
-Edite os `MOCK_*` no `local/.env` (lista completa no `.env.example`) e recrie só o mock; ele lê os valores a cada requisição:
-
-```bash
-# Provedor A fora do ar: a consulta usa o Provedor B (fallback pelo orquestrador).
-# Edite MOCK_PROVIDER_A_FAILURE=unavailable no local/.env e recrie o mock:
-docker compose -f local/docker-compose.yml up -d mock-providers
-```
-
-Também dá para passar a variável só no comando, sem editar o arquivo: `MOCK_PROVIDER_A_FAILURE=slow docker compose -f local/docker-compose.yml up -d mock-providers` (volte ao padrão rodando o mesmo comando sem a variável).
-
-| Cenário | Variável | Resultado observado |
-|---|---|---|
-| Provedor A indisponível | `MOCK_PROVIDER_A_FAILURE=unavailable` | 200 em menos de 1 s, com dados vindos do Provedor B |
-| Provedor A lento | `MOCK_PROVIDER_A_FAILURE=slow` com `MOCK_PROVIDER_A_DELAY_MS=30000` | O `POST` devolve 202 na hora, o A é esperado e o `GET` devolve 200 em cerca de 30 s, com dados do A (sem chamada ao B) |
-| Provedor A lento além do limite | `MOCK_PROVIDER_A_FAILURE=slow` com `MOCK_PROVIDER_A_DELAY_MS=150000` | O A é esperado por 120 s (timeout sem nova tentativa) e a busca cai para o B: o `GET` devolve 200 em cerca de 2 min, com dados do B |
-| Resultado não lido | Qualquer busca lenta, sem fazer o `GET` | Cerca de 10 s depois de a busca terminar, o log `search_notification` aparece uma vez no `debts-search-api` |
-| Os dois provedores fora | `MOCK_PROVIDER_{A,B}_FAILURE=unavailable` | 502 `PROVEDORES_INDISPONIVEIS` |
-| Cartão A com falha técnica | `MOCK_CARD_A_RESULT=technical_failure` | `proximo_gateway: card-b` |
-| Cartão recusado | `MOCK_CARD_A_RESULT=decline` | `RECUSADO` |
-| Bancos fechados | `MOCK_BANK_{A,B}_RESULT=out_of_hours` + `MOCK_BANK_{A,B}_REOPEN_SECONDS` | item `LIQUIDANDO`; a liquidação é reagendada (mensagem com `x-opt-delivery-time`) e conclui depois da reabertura |
-
-## Simulação antifraud
+Defina as variáveis `MOCK_ANTIFRAUD_PRIMARY_RESULT` e `MOCK_ANTIFRAUD_SECONDARY_RESULT` e faça um pagamento:
 
 |Primário|Secundário|Resultado da compra|`outcome` no log|
 |--------|----------|-------------------|----------------|
-|`approve`|não é consultado|segue para a cobrança no cartão|`APPROVED`|
+|`approve`|não é consultado|segue para a cobrança|`APPROVED`|
 |`deny`|não é consultado|recusada|`DENIED`|
-|`review`|`approve`|segue para a cobrança no cartão|`APPROVED`|
+|`review`|`approve`|segue para a cobrança|`APPROVED`|
 |`review`|`deny`|recusada|`DENIED`|
 |`review`|`review`|recusada, porque ninguém resolveu a revisão, futuramente vai para o backoffice para revisão manual|`REVIEW_REFUSED`|
 
 Quando a compra é recusada:
-- O cartão não é cobrado e o `card-b` não é tentado.
-- O pedido vira `RECUSADO`, com o motivo "O pagamento não foi aprovado pela análise de segurança".
+- A tela mostra "Pagamento recusado", com o motivo "O pagamento não foi aprovado pela análise de segurança.".
+- Nada é cobrado e nenhum outro gateway é tentado.
 - Os débitos são liberados para um novo pedido.
 
 Se o primário falhar tecnicamente (timeout ou fora do ar), o secundário também não é chamado. A compra é recusada com `antifraud_unavailable`. O mock não tem um valor para simular essa falha no antifraude, só `approve`, `deny` e `review`.
@@ -189,6 +204,27 @@ Logs:
 ```sh
 docker compose -f local/docker-compose.yml logs checkout | grep "antifraud evaluated"
 ```
+
+### 8. Débito já em outro pedido
+
+1. Depois de pagar, na tela **Pedido**, clique em **Ver a consulta**.
+2. Clique em **Ir para o pagamento** e tente pagar de novo.
+3. A tela mostra "Não foi possível concluir o pagamento", porque o débito já está em um pedido (409 `DEBITO_JA_EM_PEDIDO`).
+
+Para repetir as demonstrações, use outra placa ou apague o banco com `down -v`.
+
+### 9. Liquidação dos débitos (boleto e banco)
+
+A liquidação roda sozinha depois do pagamento. Defina a variável **antes** de pagar e acompanhe a tela **Pedido**.
+
+| Cenário | Variáveis | O que a tela mostra |
+|---|---|---|
+| Um banco sem saldo | `MOCK_BANK_A_RESULT=no_balance` | Tudo "Quitado": o outro banco paga (plano B) |
+| Bancos fechados | `MOCK_BANK_A_RESULT=out_of_hours` e `MOCK_BANK_B_RESULT=out_of_hours` | Débito "Agendado", com o motivo de banco fora do horário. Quita depois de cerca de 60 s (`MOCK_BANK_X_REOPEN_SECONDS`) |
+| Bancos sem saldo ou desativados | `MOCK_BANK_A_RESULT` e `MOCK_BANK_B_RESULT` com `no_balance` ou `disabled` | Débito "Agendado", com nova tentativa a cada 5 min. Volte ao padrão para quitar; sem isso, vai para "Análise manual" |
+| Recusa definitiva do banco | `MOCK_BANK_A_RESULT=definitive_error` e `MOCK_BANK_B_RESULT=definitive_error` | "Análise manual" e pedido "Pendência em análise" |
+| Valor do boleto mudou | `MOCK_PROVIDER_A_BILL_RESULT=amount_changed` e `MOCK_PROVIDER_B_BILL_RESULT=amount_changed` | "Análise manual" com o motivo e pedido "Pendência em análise" |
+| Débito já pago no órgão | `MOCK_PROVIDER_A_BILL_RESULT=already_paid` e `MOCK_PROVIDER_B_BILL_RESULT=already_paid` | "Análise manual" com o motivo e pedido "Pendência em análise" |
 
 ## Rastrear um fluxo pelo `trace_id`
 
