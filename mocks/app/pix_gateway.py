@@ -20,6 +20,7 @@ from app.errors import MockError
 from app.idempotency import BoundedStore, IdempotencyKeyHeader, IdempotencyKeyPath
 from app.partners import (
     Amount,
+    ExternalReference,
     format_amount,
     format_timestamp,
     resolve_partner,
@@ -73,6 +74,7 @@ class PixCharge:
     pix_code: str
     expires_at: datetime
     confirms_at: datetime | None
+    external_reference: str | None = None
 
     def status(self, now: datetime) -> PixStatus:
         """Return ``PAID`` once the confirmation time has passed."""
@@ -88,6 +90,7 @@ class PixChargeRequest(BaseModel):
 
     order_id: str = Field(min_length=1, max_length=MAX_ID_LENGTH)
     amount: Amount
+    external_reference: ExternalReference | None = None
 
 
 class PixChargeResponse(BaseModel):
@@ -173,6 +176,7 @@ def _new_charge(request: PixChargeRequest, behavior: PixBehavior, now: datetime)
         pix_code=f"00020126mockpix{payment_id}520400005303986540{request.amount:.2f}5802BR",
         expires_at=now + PIX_VALIDITY,
         confirms_at=confirms_at,
+        external_reference=request.external_reference,
     )
 
 
@@ -219,6 +223,7 @@ async def create_charge(
             charge.id,
             charge.order_id,
             behavior.confirm_delay_ms / MS_PER_SECOND,
+            charge.external_reference,
         )
 
     return _to_response(charge)

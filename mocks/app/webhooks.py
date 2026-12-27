@@ -2,7 +2,11 @@
 
 The target is ``{WEBHOOK_BASE_URL}/webhooks/{gateway}`` and the body is JSON::
 
-    {"event": "PAID" | "CHARGEBACK", "payment_id": "...", "order_id": "...", "occurred_at": "..."}
+    {"event": "PAID" | "CHARGEBACK", "payment_id": "...", "order_id": "...",
+     "external_reference": "...", "occurred_at": "..."}
+
+``external_reference`` is the opaque string the charge sent; it is left out when the
+charge did not send one. It is part of the body, so the signature covers it.
 
 Headers: ``X-Timestamp`` (Unix epoch seconds) and ``X-Signature``, the lowercase hex
 HMAC-SHA256 of ``"<timestamp>." + raw body bytes`` with the secret
@@ -112,6 +116,7 @@ class WebhookDispatcher:
         payment_id: str,
         order_id: str,
         delay_seconds: float,
+        external_reference: str | None = None,
     ) -> None:
         """Send a webhook after a delay, without blocking the caller.
 
@@ -122,17 +127,20 @@ class WebhookDispatcher:
             payment_id (str): The id of the payment at the gateway.
             order_id (str): The id of the order the charge belongs to.
             delay_seconds (float): Wait before the first attempt.
+            external_reference (str | None): The reference sent in the charge,
+                echoed in the body. ``None`` omits the field.
         """
 
-        body = json.dumps(
-            {
-                "event": event.value,
-                "payment_id": payment_id,
-                "order_id": order_id,
-                "occurred_at": format_timestamp(utc_now()),
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+        payload = {
+            "event": event.value,
+            "payment_id": payment_id,
+            "order_id": order_id,
+            "occurred_at": format_timestamp(utc_now()),
+        }
+        if external_reference is not None:
+            payload["external_reference"] = external_reference
+
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
         self._spawn(self._deliver_after(gateway_id, event, body, delay_seconds))
 

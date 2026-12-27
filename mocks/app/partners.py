@@ -13,6 +13,11 @@ from app.errors import MockError
 # Positive, at most 2 decimal places. JSON numbers and strings are both accepted.
 Amount = Annotated[Decimal, Field(gt=0, max_digits=MAX_AMOUNT_DIGITS, decimal_places=2)]
 
+# Opaque correlation string the charge sends and the webhook echoes back
+# (the platform uses "<protocol_id>:<trace_id>"). The gateway never parses it.
+MAX_EXTERNAL_REFERENCE_LENGTH = 128
+ExternalReference = Annotated[str, Field(min_length=1, max_length=MAX_EXTERNAL_REFERENCE_LENGTH)]
+
 
 def format_amount(amount: Decimal) -> str:
     """Format money as a string with 2 decimal places (internal calls use strings)."""

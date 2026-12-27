@@ -108,12 +108,12 @@ Placa sem débitos: `<debts />`.
 
 ### `POST /provider-a/bills` — JSON
 
-Entrada (`original_amount` aceita número ou texto, positivo, até 2 casas; `due_date` em `YYYY-MM-DD`):
+Entrada (`original_amount` e `updated_amount` aceitam número ou texto, positivo, até 2 casas; `due_date` em `YYYY-MM-DD`). O `updated_amount` (valor com juros) é **obrigatório**: o boleto é emitido nesse valor, não no original (sem ele: `422 invalid_request`):
 
 ```json
 {
   "plate": "ABC1234",
-  "debt": {"type": "IPVA", "original_amount": 1500.00, "due_date": "2024-01-10"}
+  "debt": {"type": "IPVA", "original_amount": 1500.00, "updated_amount": 1800.00, "due_date": "2024-01-10"}
 }
 ```
 
@@ -124,13 +124,13 @@ Saída (sempre `200` quando o provedor responde; o resultado vai em `status`):
   "plate": "ABC1234",
   "status": "ISSUED",
   "barcode": "01234567890123456789012345678901234567890123",
-  "amount": 1500.0
+  "amount": 1800.0
 }
 ```
 
 ### `POST /provider-b/bills` — XML
 
-Entrada (mesmos nomes de campo do Provedor B na consulta):
+Entrada (mesmos nomes de campo do Provedor B na consulta, mais `<updated_value>`, o valor atualizado, **obrigatório**):
 
 ```xml
 <request>
@@ -138,6 +138,7 @@ Entrada (mesmos nomes de campo do Provedor B na consulta):
   <debt>
     <category>IPVA</category>
     <value>1500.00</value>
+    <updated_value>1800.00</updated_value>
     <expiration>2024-01-10</expiration>
   </debt>
 </request>
@@ -151,19 +152,19 @@ Saída (`200`, `application/xml`):
   <plate>ABC1234</plate>
   <status>ISSUED</status>
   <barcode>01234567890123456789012345678901234567890123</barcode>
-  <value>1500.00</value>
+  <value>1800.00</value>
 </response>
 ```
 
 ### `status` do boleto (igual nos dois provedores)
 
-Os valores são os mesmos do evento `bills.completed`. O `amount` (A) ou `value` (B) é o valor do débito **no provedor**.
+Os valores são os mesmos do evento `bills.completed`. O `amount` (A) ou `value` (B) é o valor do débito **no provedor**. O pedido leva o valor original e o atualizado; o provedor trabalha com o **atualizado** (`updated_amount` / `<updated_value>`).
 
 | `MOCK_PROVIDER_X_BILL_RESULT` | `status` | `barcode` | `amount` / `value` |
 |---|---|---|---|
-| `ok` | `ISSUED` | 44 dígitos, fixo para o mesmo débito | `original_amount` pedido |
-| `amount_changed` | `AMOUNT_CHANGED` | `null` (A) ou elemento ausente (B) | valor atual do provedor: `original_amount` × 1,10, arredondado em 2 casas |
-| `already_paid` | `ALREADY_PAID` | `null` (A) ou elemento ausente (B) | `original_amount` pedido |
+| `ok` | `ISSUED` | 44 dígitos, fixo para o mesmo débito e valor atualizado | `updated_amount` pedido |
+| `amount_changed` | `AMOUNT_CHANGED` | `null` (A) ou elemento ausente (B) | valor atual do provedor: `updated_amount` × 1,10, arredondado em 2 casas |
+| `already_paid` | `ALREADY_PAID` | `null` (A) ou elemento ausente (B) | `updated_amount` pedido |
 
 ## Gateways de pagamento, antifraude e bancos
 
@@ -197,8 +198,10 @@ Resposta `201` (com `Cache-Control: no-store`):
 Cabeçalho `Idempotency-Key`. Entrada (`installments` de 1 a 12; `token` vindo da tokenização no **mesmo** gateway):
 
 ```json
-{"order_id": "6f1c...", "amount": "1234.50", "installments": 3, "token": "tok_card-a_..."}
+{"order_id": "6f1c...", "amount": "1234.50", "installments": 3, "token": "tok_card-a_...", "external_reference": "<protocol_id>:<trace_id>"}
 ```
+
+`external_reference` é opcional (texto opaco de 1 a 128 caracteres, que o mock não interpreta). É guardado com a cobrança e devolvido no webhook `CHARGEBACK`.
 
 Saída `200` (aprovada ou recusada; recusa **não** é erro de HTTP):
 
@@ -226,8 +229,10 @@ Com `MOCK_CARD_X_CHARGEBACK=true`, cada cobrança aprovada chama o webhook `CHAR
 Cabeçalho `Idempotency-Key`. Entrada:
 
 ```json
-{"order_id": "6f1c...", "amount": "95.00"}
+{"order_id": "6f1c...", "amount": "95.00", "external_reference": "<protocol_id>:<trace_id>"}
 ```
+
+`external_reference` é opcional (texto opaco de 1 a 128 caracteres, que o mock não interpreta). É guardado com a cobrança e devolvido no webhook `PAID`.
 
 Saída `200`:
 
@@ -258,9 +263,10 @@ Saída `200`:
 Corpo (compacto, sem espaços):
 
 ```json
-{"event": "PAID", "payment_id": "pix_...", "order_id": "6f1c...", "occurred_at": "2024-05-10T12:00:03Z"}
+{"event": "PAID", "payment_id": "pix_...", "order_id": "6f1c...", "external_reference": "<protocol_id>:<trace_id>", "occurred_at": "2024-05-10T12:00:03Z"}
 ```
 
+- `external_reference` é o texto enviado na cobrança, devolvido sem mudança. Só aparece quando a cobrança o enviou; sem ele o corpo é o mesmo de antes (webhook sem o campo continua válido). Como faz parte do corpo, a assinatura o cobre.
 - `event`: `PAID` (PIX) ou `CHARGEBACK` (cartão). `payment_id` é o `id` da cobrança no gateway; `order_id` é o enviado na cobrança.
 - Resposta `2xx` do destino = entregue. `5xx`, `408`, `429` ou erro de rede: até 5 tentativas, esperando 1, 2, 4 e 8 s, cada uma com novo `X-Timestamp` e nova assinatura (o corpo é o mesmo). Outro `4xx`: desiste na hora. O `occurred_at` é o do evento, não o da tentativa.
 - Sem `WEBHOOK_BASE_URL` ou sem o segredo do gateway, o webhook não é enviado e o mock registra um aviso.

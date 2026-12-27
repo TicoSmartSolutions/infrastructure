@@ -36,6 +36,7 @@ class BillDebt(BaseModel):
 
     type: str = Field(min_length=1, max_length=MAX_DEBT_TYPE_LENGTH)
     original_amount: Decimal = Field(gt=0, max_digits=MAX_AMOUNT_DIGITS, decimal_places=2)
+    updated_amount: Decimal = Field(gt=0, max_digits=MAX_AMOUNT_DIGITS, decimal_places=2)
     due_date: date
 
 
@@ -67,16 +68,16 @@ def _build_barcode(provider_code: str, request: BillRequest) -> str:
     """Build a deterministic fake barcode: the same debt always gets the same one."""
 
     debt = request.debt
-    seed = f"{provider_code}|{request.plate}|{debt.type}|{debt.original_amount}|{debt.due_date}"
+    seed = f"{provider_code}|{request.plate}|{debt.type}|{debt.updated_amount}|{debt.due_date}"
     digits = str(int(hashlib.sha256(seed.encode("utf-8")).hexdigest(), 16))
 
     return digits.zfill(BARCODE_LENGTH)[:BARCODE_LENGTH]
 
 
-def _current_provider_amount(original_amount: Decimal) -> Decimal:
+def _current_provider_amount(updated_amount: Decimal) -> Decimal:
     """Return the value the provider holds when it disagrees with the request."""
 
-    return (original_amount * AMOUNT_CHANGE_FACTOR).quantize(CENTS, rounding=ROUND_HALF_UP)
+    return (updated_amount * AMOUNT_CHANGE_FACTOR).quantize(CENTS, rounding=ROUND_HALF_UP)
 
 
 def issue_bill(provider_code: str, request: BillRequest, result: BillResult) -> BillOutcome:
@@ -88,12 +89,14 @@ def issue_bill(provider_code: str, request: BillRequest, result: BillResult) -> 
         result (BillResult): The result configured for the provider.
 
     Returns:
-        BillOutcome: ``ISSUED`` with a barcode and the requested amount;
-        ``AMOUNT_CHANGED`` with the provider's current amount and no barcode; or
-        ``ALREADY_PAID`` with the requested amount and no barcode.
+        BillOutcome: ``ISSUED`` with a barcode and the requested (updated) amount;
+        ``AMOUNT_CHANGED`` with the provider's current amount (updated amount
+        plus 10%) and no barcode; or ``ALREADY_PAID`` with the requested
+        (updated) amount and no barcode.
     """
 
-    requested_amount = request.debt.original_amount
+    # Bills are issued at the updated amount (with interest), not the original one.
+    requested_amount = request.debt.updated_amount
 
     if result is BillResult.AMOUNT_CHANGED:
         return BillOutcome(

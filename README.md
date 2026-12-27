@@ -192,16 +192,27 @@ docker compose -f local/docker-compose.yml logs checkout | grep "antifraud evalu
 
 ## Rastrear um fluxo pelo `trace_id`
 
-O `api-gateway` cria um `trace_id` por requisição (ignora o que o cliente mandar), devolve-o no cabeçalho `X-Trace-Id` e o repassa em `traceparent` às APIs e às mensagens. Todos os logs são JSON:
+Cada jornada (da consulta ao pagamento) tem **um `trace_id`**, usado pelos desenvolvedores para depurar o fluxo. O usuário final enxerga só o **`protocolo`** (`protocol_id`), o identificador dele. Os dois são valores independentes (um não é calculado a partir do outro) e ficam ligados:
 
-```bash
-docker compose -f local/docker-compose.yml logs --no-log-prefix | grep <trace_id>
-```
+- **Nos logs:** as linhas trazem `trace_id` e `protocol_id`, então se filtra por qualquer um. Todos os logs são JSON:
+
+  ```bash
+  docker compose -f local/docker-compose.yml logs --no-log-prefix | grep <trace_id>
+  docker compose -f local/docker-compose.yml logs --no-log-prefix | grep <protocol_id>
+  ```
+
+- **No banco:** a tabela `search.protocols` tem `id` (o protocolo) e `trace_id`.
+
+  ```bash
+  docker compose -f local/docker-compose.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT id, trace_id FROM search.protocols ORDER BY created_at DESC LIMIT 5;"'
+  ```
+
+- **Ids provisórios:** o `api-gateway` ignora o `traceparent` que o cliente mandar e cria o `trace_id` da requisição que abre a jornada. Nas requisições seguintes (acompanhamento, pedido, webhook) ele só conhece a jornada depois da resposta; a linha de chegada leva um `trace_id` provisório, e as linhas seguintes trazem `request_trace_id` ligando o provisório ao da jornada.
 
 - **Consulta:** `api-gateway`, `debts-search-api`, `payments-api` (opções), `fetch-strategies` e `fetcher-orchestrator-api`.
 - **Criação do pedido:** `api-gateway`, `payments-api` e `checkout`.
-- **Confirmação do pagamento:** o webhook inicia um trace novo (o gateway de pagamento é quem chama) que segue por `api-gateway`, `checkout`, `payments-api`, `fetch-strategies` (boleto), `fetcher-orchestrator-api` e `settlement-worker` até o pedido ficar `LIQUIDADO`.
-- Os mocks (`mock-providers`) não registram o `trace_id`: são parceiros externos simulados.
+- **Confirmação do pagamento:** o gateway de pagamento devolve no webhook o `external_reference` (`<protocol_id>:<trace_id>`) que a cobrança enviou. O webhook volta à jornada original (webhook sem `external_reference` continua válido, mas fica sob um trace próprio) e segue por `api-gateway`, `checkout`, `payments-api`, `fetch-strategies` (boleto), `fetcher-orchestrator-api` e `settlement-worker` até o pedido ficar `LIQUIDADO`.
+- Os mocks (`mock-providers`) não registram o `trace_id`: são parceiros externos simulados. Os mocks de PIX e cartão só guardam o `external_reference` da cobrança e o devolvem no webhook; os de boleto recebem o valor atualizado (`updated_amount` / `<updated_value>`) e emitem o boleto nele.
 
 ## Conferir o RabbitMQ
 

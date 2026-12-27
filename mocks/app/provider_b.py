@@ -88,6 +88,7 @@ def _parse_bill_request(body: bytes) -> BillRequest:
         "debt": {
             "type": debt.findtext("category") if debt is not None else None,
             "original_amount": debt.findtext("value") if debt is not None else None,
+            "updated_amount": debt.findtext("updated_value") if debt is not None else None,
             "due_date": debt.findtext("expiration") if debt is not None else None,
         },
     }

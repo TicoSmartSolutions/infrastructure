@@ -25,7 +25,7 @@ from app.env_config import (
 )
 from app.errors import MockError
 from app.idempotency import BoundedStore, IdempotencyKeyHeader, IdempotencyKeyPath
-from app.partners import Amount, format_amount, resolve_partner, variant_key
+from app.partners import Amount, ExternalReference, format_amount, resolve_partner, variant_key
 from app.webhooks import WebhookDispatcher, WebhookEvent, get_webhook_dispatcher
 
 MAX_INSTALLMENTS = 12
@@ -72,6 +72,7 @@ class CardCharge:
     installments: int
     order_id: str
     decline_reason: str | None
+    external_reference: str | None = None
 
 
 class CardChargeRequest(BaseModel):
@@ -81,6 +82,7 @@ class CardChargeRequest(BaseModel):
     amount: Amount
     installments: int = Field(ge=1, le=MAX_INSTALLMENTS)
     token: str = Field(min_length=1, max_length=MAX_TOKEN_LENGTH, repr=False)
+    external_reference: ExternalReference | None = None
 
 
 class CardChargeResponse(BaseModel):
@@ -163,6 +165,7 @@ def _decide_charge(request: CardChargeRequest, behavior: CardBehavior) -> CardCh
         installments=request.installments,
         order_id=request.order_id,
         decline_reason=DECLINE_REASON if declined else None,
+        external_reference=request.external_reference,
     )
 
 
@@ -217,6 +220,7 @@ async def create_charge(
             charge.id,
             charge.order_id,
             CHARGEBACK_DELAY_SECONDS,
+            charge.external_reference,
         )
 
     if behavior.result is CardResult.SLOW:
