@@ -213,18 +213,62 @@ docker compose -f local/docker-compose.yml logs checkout | grep "antifraud evalu
 
 Para repetir as demonstrações, use outra placa ou apague o banco com `down -v`.
 
-### 9. Liquidação dos débitos (boleto e banco)
+### 9. Liquidação dos débitos (boleto e banco) (TODO: Em Revisão no FEAT-004)
 
-A liquidação roda sozinha depois do pagamento. Defina a variável **antes** de pagar e acompanhe a tela **Pedido**.
+A liquidação roda sozinha depois do pagamento. Defina a variável **antes** de pagar e acompanhe a tela **Pedido**. Pelas regras de roteamento o IPVA é liquidado primeiro no Banco A e depois no Banco B. Já a Multa é liquidado primeiro no Banco B e depois no A.
 
 | Cenário | Variáveis | O que a tela mostra |
 |---|---|---|
-| Um banco sem saldo | `MOCK_BANK_A_RESULT=no_balance` | Tudo "Quitado": o outro banco paga (plano B) |
+| Banco de liquidar IPVA sem saldo | `MOCK_BANK_A_RESULT=no_balance` | Tudo "Quitado": o IPVA vai para outro banco e paga (plano B) |
+| Banco de liquidar Multa sem saldo | `MOCK_BANK_B_RESULT=no_balance` | Tudo "Quitado": a Multa vai para outro banco e paga (plano B) |
+| Um banco fechado | `MOCK_BANK_A_RESULT=out_of_hours` e `MOCK_BANK_B_RESULT=pay` | Tudo "Quitado": o banco que liquida o IPVA paga pelo outro banco (plano B) |
 | Bancos fechados | `MOCK_BANK_A_RESULT=out_of_hours` e `MOCK_BANK_B_RESULT=out_of_hours` | Débito "Agendado", com o motivo de banco fora do horário. Quita depois de cerca de 60 s (`MOCK_BANK_X_REOPEN_SECONDS`) |
-| Bancos sem saldo ou desativados | `MOCK_BANK_A_RESULT` e `MOCK_BANK_B_RESULT` com `no_balance` ou `disabled` | Débito "Agendado", com nova tentativa a cada 5 min. Volte ao padrão para quitar; sem isso, vai para "Análise manual" |
-| Recusa definitiva do banco | `MOCK_BANK_A_RESULT=definitive_error` e `MOCK_BANK_B_RESULT=definitive_error` | "Análise manual" e pedido "Pendência em análise" |
+| Um banco desativado | `MOCK_BANK_A_RESULT=disabled` e `MOCK_BANK_B_RESULT=pay` | Tudo "Quitado": o banco de IPVA tenta a cada 5 minutos durante 20 minutos, depois vai para o banco B e liquida. |
+| Bancos desativados ou sem saldo | `MOCK_BANK_A_RESULT` e `MOCK_BANK_B_RESULT` com valor `no_balance` ou `disabled` | Débito "Agendado", com nova tentativa a cada 5 min. Volte ao padrão para quitar; sem isso, depois de 20 minutos vai para "Análise manual" |
+| Recusa definitiva do banco A (revisão manual) | `MOCK_BANK_A_RESULT=definitive_error` e `MOCK_BANK_B_RESULT=pay` | O IPVA ficou em revião manual e a multa foi liquidado, na regras o IPVA (liquida no banco A e se der ruim tenta o banco B), já nas multas pelas regras tenta primeiro liquidar o banco B e depois pelo banco A |
+| Recusa definitiva do banco B (revisão manual) | `MOCK_BANK_A_RESULT=pay` e `MOCK_BANK_B_RESULT=definitive_error` | O IPVA é liquidado e a multa fica em revisão manual. |
+| Recusa definitiva do banco | `MOCK_BANK_A_RESULT=definitive_error` e `MOCK_BANK_B_RESULT=definitive_error` | "Análise manual" e pedido "Pendência em análise" para ambos |
 | Valor do boleto mudou | `MOCK_PROVIDER_A_BILL_RESULT=amount_changed` e `MOCK_PROVIDER_B_BILL_RESULT=amount_changed` | "Análise manual" com o motivo e pedido "Pendência em análise" |
 | Débito já pago no órgão | `MOCK_PROVIDER_A_BILL_RESULT=already_paid` e `MOCK_PROVIDER_B_BILL_RESULT=already_paid` | "Análise manual" com o motivo e pedido "Pendência em análise" |
+
+### 10. Circuit breaker (disjuntor) dos provedores de débitos
+
+O *circuit breaker* (disjuntor) evita insistir em um provedor que está fora. Depois de **3 falhas seguidas**, o `fetcher-orchestrator-api` "abre o circuito" do provedor e, por **30 s**, não o escolhe: a consulta vai direto para o outro. Passado o prazo, a próxima consulta testa o provedor: se der certo, o circuito fecha; se falhar, abre por mais 30 s. Este cenário derruba o Provedor A.
+
+Na tela, **o resultado aparece normalmente em todos os passos**, vindo do Provedor B quando o A não responde. O disjuntor só é visto nos logs, então acompanhe em um segundo terminal:
+
+```bash
+docker compose -f local/docker-compose.yml logs fetcher-orchestrator-api -f --tail 0 | grep -E "circuit breaker|fetcher selected"
+```
+
+Use uma placa nova em cada consulta: uma placa repetida vem do cache e não chama o provedor.
+
+1. Faça uma consulta normal. O sucesso zera a contagem de falhas do Provedor A.
+2. Derrube o Provedor A:
+
+   ```bash
+   MOCK_PROVIDER_A_FAILURE=unavailable docker compose -f local/docker-compose.yml up -d --wait mock-providers
+   ```
+
+3. Faça 3 consultas, esperando o resultado de cada uma. Em cada uma o log mostra `fetcher selected` com `provider_a` e depois com `provider_b`. Na terceira aparece `circuit breaker state changed`, de `CLOSED` para `OPEN`.
+4. Religue o Provedor A e, assim que o comando terminar, faça outra consulta. Ela precisa acontecer em até 30 s depois da terceira falha:
+
+   ```bash
+   docker compose -f local/docker-compose.yml up -d --wait mock-providers
+   ```
+
+   **Mesmo com o A de volta, só o `provider_b` é escolhido**: o circuito continua aberto. No log, `tried` está vazio e `remaining_by_filter.circuit_breaker` cai de 2 para 1.
+5. Espere 30 s e faça mais uma consulta. O `provider_a` é escolhido de novo, como teste, e o circuito muda de `HALF_OPEN` para `CLOSED`.
+
+Para ver o estado salvo no banco (`OPEN`, falhas seguidas e hora da abertura):
+
+```bash
+docker compose -f local/docker-compose.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT category, fetcher, state, consecutive_failures, opened_at FROM orchestrator.breaker_state ORDER BY category, fetcher;"'
+```
+
+- O banco continua mostrando `OPEN` depois dos 30 s, até chegar o resultado do teste.
+- Se o A ainda estiver fora no passo 5, o teste falha, o circuito volta para `OPEN` e a consulta é atendida pelo B.
+- O estado fica no banco: reiniciar o `fetcher-orchestrator-api` não fecha o circuito.
 
 ## Rastrear um fluxo pelo `trace_id`
 
