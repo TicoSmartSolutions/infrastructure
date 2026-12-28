@@ -215,21 +215,138 @@ Para repetir as demonstrações, use outra placa ou apague o banco com `down -v`
 
 ### 9. Liquidação dos débitos (boleto e banco)
 
-A liquidação roda sozinha depois do pagamento. Defina a variável **antes** de pagar e acompanhe a tela **Pedido**. Pelas regras de roteamento o IPVA é liquidado primeiro no Banco A e depois no Banco B. Já a Multa é liquidado primeiro no Banco B e depois no A.
+Depois que o pagamento é confirmado, o sistema quita os débitos sozinho, em duas etapas por débito: **gera o boleto** no provedor que informou o débito e **paga o boleto** em um banco. Os provedores e os bancos (A e B) são simulados. A forma de pagamento do cliente (PIX ou cartão) não muda a liquidação.
 
-| Cenário | Variáveis | O que a tela mostra |
+#### Regras testadas
+
+| Regra | O que vale |
+|---|---|
+| R1. Um débito por vez | Na ordem de vencimento: IPVA e depois Multa. Enquanto o primeiro não termina (mesmo "Agendado"), o segundo fica "Na fila". "Análise manual" conta como terminado. |
+| R2. Ordem dos bancos | IPVA: Banco A, depois B. Multa: Banco B, depois A. O segundo é o **plano B**. |
+| R3. Plano B | Banco fora do horário, desativado ou sem saldo é pulado, e o outro paga **na hora**, sem espera. |
+| R4. Nenhum banco pode pagar | O débito fica "Agendado". Se algum banco está fora do horário, tenta de novo na reabertura; se não, em 5 min. |
+| R5. Limite de tentativas | São 5 para o boleto e 5 para o banco, em cada débito. Na 5ª falha, vai para "Análise manual". |
+| R6. Recusa definitiva | O débito vai direto para "Análise manual": o outro banco não é usado e não há nova tentativa. |
+| R7. Nunca pagar duas vezes | Sem saber se o débito já foi pago, o sistema **não** paga: agenda, espera 60 s e confere de novo. |
+| R8. Problema no boleto | Valor mudou ou débito já pago: "Análise manual", sem chamar banco. Provedor fora do ar: novas tentativas depois de 30 s, 2 min, 10 min e 30 min. |
+| R9. Fim do pedido | Todos quitados: "Débitos quitados". Se algum ficou em "Análise manual": "Pendência em análise". |
+
+#### Como executar cada cenário
+
+Uma vez em cada terminal, na raiz deste repositório, crie o atalho `mocks`, que recria os parceiros simulados com as variáveis informadas:
+
+```bash
+mocks() { env "$@" docker compose -f local/docker-compose.yml up -d --force-recreate --wait mock-providers; }
+```
+
+Para cada cenário:
+
+1. No frontend, consulte uma **placa nova**.
+2. Rode o comando do cenário.
+3. Clique em **Ir para o pagamento**, escolha **Total (IPVA e multas)** e **PIX** e clique em **Gerar PIX**. O mock confirma em cerca de 3 s.
+4. Acompanhe a situação e o motivo de cada débito na tela **Pedido**.
+5. Confira no banco de dados **qual banco pagou** (a tela não mostra) e quantas tentativas houve. Troque `ABC1234` pela placa:
+
+   ```bash
+   docker compose -f local/docker-compose.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT i.debt_type, i.status, i.bank, i.bill_attempts, i.settlement_attempts, i.status_reason FROM payments.order_items i JOIN payments.orders o ON o.id = i.order_id WHERE o.plate = '\''ABC1234'\'' ORDER BY i.position;"'
+   ```
+
+6. Volte ao padrão:
+
+   ```bash
+   mocks MOCK_BANK_A_RESULT=pay MOCK_BANK_B_RESULT=pay
+   ```
+
+As variáveis que o comando não informa vêm do `local/.env`: deixe nele as `MOCK_PROVIDER_*` no padrão do `.env.example`. Para ver cada tentativa no log (`result`, `reason`, `settled_by` e `attempt`):
+
+```bash
+docker compose -f local/docker-compose.yml logs settlement-worker | grep "settlement evaluated"
+```
+
+#### A. Fluxo normal e plano B (R1, R2, R3)
+
+Em todos, os dois débitos ficam "Quitado" e o pedido "Débitos quitados" em cerca de 10 s. O que muda é o banco que pagou (coluna `bank`).
+
+| Cenário | Comando | Banco do IPVA | Banco da Multa |
+|---|---|---|---|
+| 1. Tudo normal | `mocks MOCK_BANK_A_RESULT=pay MOCK_BANK_B_RESULT=pay` | `bank-a` | `bank-b` |
+| 2. Banco A sem saldo | `mocks MOCK_BANK_A_RESULT=no_balance MOCK_BANK_B_RESULT=pay` | `bank-b` (plano B) | `bank-b` |
+| 3. Banco B sem saldo | `mocks MOCK_BANK_A_RESULT=pay MOCK_BANK_B_RESULT=no_balance` | `bank-a` | `bank-a` (plano B) |
+| 4. Banco A desativado | `mocks MOCK_BANK_A_RESULT=disabled MOCK_BANK_B_RESULT=pay` | `bank-b` (plano B) | `bank-b` |
+| 5. Banco A fora do horário | `mocks MOCK_BANK_A_RESULT=out_of_hours MOCK_BANK_B_RESULT=pay` | `bank-b` (plano B) | `bank-b` |
+
+#### B. Nenhum banco pode pagar (R1, R4, R5)
+
+Em todos, o IPVA fica "Agendado" e a Multa "Na fila".
+
+**6. Os dois fora do horário**
+
+```bash
+mocks MOCK_BANK_A_RESULT=out_of_hours MOCK_BANK_B_RESULT=out_of_hours
+```
+
+- Motivo: "O banco está fora do horário. O pagamento será feito no próximo horário disponível."
+- Os bancos reabrem em 60 s (`MOCK_BANK_A_REOPEN_SECONDS` e `MOCK_BANK_B_REOPEN_SECONDS`) e o pedido é quitado: IPVA no `bank-a`, Multa no `bank-b`.
+- A tela pode voltar uma vez para "Agendado" antes de quitar, porque o mock informa a reabertura sem os milissegundos. Por isso `settlement_attempts` do IPVA pode chegar a 3.
+
+**7. Sem saldo ou desativado, e o banco volta**
+
+```bash
+mocks MOCK_BANK_A_RESULT=no_balance MOCK_BANK_B_RESULT=disabled
+```
+
+- Motivo: "O banco está indisponível. Vamos tentar de novo automaticamente."
+- Volte ao padrão (passo 6). O pedido é quitado na próxima tentativa, em até 5 min.
+
+**8. Tentativas esgotadas**
+
+Mesmo comando do cenário 7, **sem** voltar ao padrão:
+
+- Depois de cerca de 20 min (5 tentativas), o IPVA vai para "Análise manual": "Não conseguimos pagar este débito após várias tentativas. Nossa equipe vai analisar o caso."
+- Só então a Multa começa, com as 5 tentativas dela. Depois de mais 20 min, o pedido fica em "Pendência em análise".
+- Para não esperar os 40 min, volte ao padrão quando o IPVA for para análise: a Multa é quitada na próxima tentativa e o pedido fica em "Pendência em análise".
+
+#### C. Recusa definitiva do banco (R2, R6, R9)
+
+O débito recusado mostra "Não foi possível liquidar este débito. Nossa equipe vai analisar o caso.", com `payment_rejected` no banco de dados e uma só tentativa. O pedido fica em "Pendência em análise".
+
+| Cenário | Comando | IPVA | Multa |
+|---|---|---|---|
+| 9. Banco A recusa | `mocks MOCK_BANK_A_RESULT=definitive_error MOCK_BANK_B_RESULT=pay` | "Análise manual" (`bank-a`): o B não é tentado | "Quitado" (`bank-b`, o primeiro da Multa) |
+| 10. Banco B recusa | `mocks MOCK_BANK_A_RESULT=pay MOCK_BANK_B_RESULT=definitive_error` | "Quitado" (`bank-a`) | "Análise manual" (`bank-b`): o A não é tentado |
+| 11. Os dois recusam | `mocks MOCK_BANK_A_RESULT=definitive_error MOCK_BANK_B_RESULT=definitive_error` | "Análise manual" (`bank-a`) | "Análise manual" (`bank-b`) |
+
+#### D. Banco sem resposta (R7)
+
+**12. Não dá para saber se o débito já foi pago**
+
+1. Consulte uma placa nova, feche os dois bancos por 2 min e pague:
+
+   ```bash
+   mocks MOCK_BANK_A_RESULT=out_of_hours MOCK_BANK_B_RESULT=out_of_hours MOCK_BANK_A_REOPEN_SECONDS=120 MOCK_BANK_B_REOPEN_SECONDS=120
+   ```
+
+2. Quando o IPVA ficar "Agendado", derrube os parceiros:
+
+   ```bash
+   docker compose -f local/docker-compose.yml stop mock-providers
+   ```
+
+3. Cerca de 2 min depois do pagamento, o motivo muda para "Estamos confirmando o pagamento deste débito com o banco.".
+4. Volte ao padrão (passo 6). Em até 60 s o pedido é quitado. Se os parceiros ficarem fora por mais uns 4 min, o IPVA vai para "Análise manual" com o mesmo motivo, para alguém conferir com o banco.
+
+O mock não simula uma queda **no meio** do pagamento. Esse caso é coberto pelos testes automatizados do `payment-strategies` (`tests/settlement/test_settlement_plan_b.py`).
+
+#### E. Problemas no boleto (R5, R8, R9)
+
+| Cenário | Comando | O que a tela mostra |
 |---|---|---|
-| Banco de liquidar IPVA sem saldo | `MOCK_BANK_A_RESULT=no_balance` | Tudo "Quitado": o IPVA vai para outro banco e paga (plano B) |
-| Banco de liquidar Multa sem saldo | `MOCK_BANK_B_RESULT=no_balance` | Tudo "Quitado": a Multa vai para outro banco e paga (plano B) |
-| Um banco fechado | `MOCK_BANK_A_RESULT=out_of_hours` e `MOCK_BANK_B_RESULT=pay` | Tudo "Quitado": o banco que liquida o IPVA paga pelo outro banco (plano B) |
-| Bancos fechados | `MOCK_BANK_A_RESULT=out_of_hours` e `MOCK_BANK_B_RESULT=out_of_hours` | Débito "Agendado", com o motivo de banco fora do horário. Quita depois de cerca de 60 s (`MOCK_BANK_X_REOPEN_SECONDS`) |
-| Um banco desativado | `MOCK_BANK_A_RESULT=disabled` e `MOCK_BANK_B_RESULT=pay` | Tudo "Quitado": o banco de IPVA tenta a cada 5 minutos durante 20 minutos, depois vai para o banco B e liquida. |
-| Bancos desativados ou sem saldo | `MOCK_BANK_A_RESULT` e `MOCK_BANK_B_RESULT` com valor `no_balance` ou `disabled` | Débito "Agendado", com nova tentativa a cada 5 min. Volte ao padrão para quitar; sem isso, depois de 20 minutos vai para "Análise manual" |
-| Recusa definitiva do banco A (revisão manual) | `MOCK_BANK_A_RESULT=definitive_error` e `MOCK_BANK_B_RESULT=pay` | O IPVA ficou em revião manual e a multa foi liquidado, na regras o IPVA (liquida no banco A e se der ruim tenta o banco B), já nas multas pelas regras tenta primeiro liquidar o banco B e depois pelo banco A |
-| Recusa definitiva do banco B (revisão manual) | `MOCK_BANK_A_RESULT=pay` e `MOCK_BANK_B_RESULT=definitive_error` | O IPVA é liquidado e a multa fica em revisão manual. |
-| Recusa definitiva do banco | `MOCK_BANK_A_RESULT=definitive_error` e `MOCK_BANK_B_RESULT=definitive_error` | "Análise manual" e pedido "Pendência em análise" para ambos |
-| Valor do boleto mudou | `MOCK_PROVIDER_A_BILL_RESULT=amount_changed` e `MOCK_PROVIDER_B_BILL_RESULT=amount_changed` | "Análise manual" com o motivo e pedido "Pendência em análise" |
-| Débito já pago no órgão | `MOCK_PROVIDER_A_BILL_RESULT=already_paid` e `MOCK_PROVIDER_B_BILL_RESULT=already_paid` | "Análise manual" com o motivo e pedido "Pendência em análise" |
+| 13. Valor do boleto mudou | `mocks MOCK_PROVIDER_A_BILL_RESULT=amount_changed MOCK_PROVIDER_B_BILL_RESULT=amount_changed` | Os dois em "Análise manual": "O valor deste débito mudou no órgão responsável. Nossa equipe vai analisar o caso." |
+| 14. Débito já pago no órgão | `mocks MOCK_PROVIDER_A_BILL_RESULT=already_paid MOCK_PROVIDER_B_BILL_RESULT=already_paid` | Os dois em "Análise manual": "Este débito já consta como pago no órgão responsável. Nossa equipe vai analisar o caso." |
+| 15. Provedor fora do ar na hora do boleto | `mocks MOCK_PROVIDER_A_FAILURE=unavailable MOCK_PROVIDER_B_FAILURE=unavailable` | IPVA "Agendado": "O órgão responsável está indisponível. Vamos tentar de novo automaticamente." |
+
+- Nos cenários 13 e 14, o pedido fica em "Pendência em análise" e nenhum banco é chamado (`bank` vazio e `settlement_attempts` 0).
+- No cenário 15, o comando precisa rodar **depois** da consulta (com os provedores fora, não há consulta). Volte ao padrão logo após o primeiro "Agendado": o pedido é quitado na tentativa seguinte. Sem voltar, o IPVA vai para "Análise manual" depois de cerca de 42 min ("Não conseguimos gerar o boleto deste débito.") e a Multa repete o mesmo ciclo.
 
 ### 10. Circuit breaker (disjuntor) dos provedores de débitos
 
