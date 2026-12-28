@@ -213,7 +213,7 @@ docker compose -f local/docker-compose.yml logs checkout | grep "antifraud evalu
 
 Para repetir as demonstrações, use outra placa ou apague o banco com `down -v`.
 
-### 9. Liquidação dos débitos (boleto e banco) (TODO: Em Revisão no FEAT-004)
+### 9. Liquidação dos débitos (boleto e banco)
 
 A liquidação roda sozinha depois do pagamento. Defina a variável **antes** de pagar e acompanhe a tela **Pedido**. Pelas regras de roteamento o IPVA é liquidado primeiro no Banco A e depois no Banco B. Já a Multa é liquidado primeiro no Banco B e depois no A.
 
